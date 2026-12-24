@@ -11,10 +11,12 @@ import (
 	"reflect"
 	"strings"
 	"testing/fstest"
+	"time"
 
 	"github.com/golang-migrate/migrate/v4"
 	_ "github.com/golang-migrate/migrate/v4/database/pgx/v5"
 	"github.com/golang-migrate/migrate/v4/source/iofs"
+	"github.com/jackc/pgx/v5/pgconn"
 	_ "github.com/lib/pq"
 	common "github.com/osiloke/gostore/common"
 	postgres_driver "gorm.io/driver/postgres"
@@ -129,9 +131,30 @@ func decodeScannedValue(v interface{}) interface{} {
 			}
 		}
 		return raw
+	case time.Time:
+		return raw.UTC()
 	default:
 		return v
 	}
+}
+
+func isUndefinedTableError(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "42P01"
+}
+
+func mapPostgresError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return common.ErrNotFound
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "42P01" {
+		return common.ErrNotFound
+	}
+	return err
 }
 
 func normalizeRowValues(src interface{}) (interface{}, map[string]interface{}, error) {
@@ -144,7 +167,23 @@ func normalizeRowValues(src interface{}) (interface{}, map[string]interface{}, e
 			m = *v
 		}
 	default:
-		return src, nil, nil
+		if src == nil {
+			return src, nil, nil
+		}
+		rv := reflect.ValueOf(src)
+		if rv.Kind() == reflect.Ptr && !rv.IsNil() {
+			rv = rv.Elem()
+		}
+		if rv.Kind() != reflect.Struct {
+			return src, nil, nil
+		}
+		b, err := json.Marshal(src)
+		if err != nil {
+			return nil, nil, fmt.Errorf("marshal struct row: %w", err)
+		}
+		if err := json.Unmarshal(b, &m); err != nil {
+			return nil, nil, fmt.Errorf("unmarshal struct row: %w", err)
+		}
 	}
 	if m == nil {
 		return src, nil, nil
@@ -174,6 +213,9 @@ func normalizeRowValues(src interface{}) (interface{}, map[string]interface{}, e
 	return out, out, nil
 }
 func (s *PostgresRows) Next(dst interface{}) (ok bool, err error) {
+	if s.cursor == nil {
+		return false, nil
+	}
 	if ok = s.cursor.Next(); ok {
 		switch v := dst.(type) {
 		case map[string]interface{}:
@@ -186,7 +228,15 @@ func (s *PostgresRows) Next(dst interface{}) (ok bool, err error) {
 				ok = true
 			}
 		default:
-			if err = s.cursor.Scan(dst); err == nil {
+			m := make(map[string]interface{})
+			if err = s.scanMap(m); err != nil {
+				return false, err
+			}
+			b, mErr := json.Marshal(m)
+			if mErr != nil {
+				return false, mErr
+			}
+			if err = json.Unmarshal(b, dst); err == nil {
 				ok = true
 			}
 		}
@@ -201,7 +251,9 @@ func (s *PostgresRows) Total() int64 {
 }
 
 func (s *PostgresRows) Close() {
-	s.cursor.Close()
+	if s.cursor != nil {
+		s.cursor.Close()
+	}
 }
 
 func (s PostgresObjectStore) CreateDatabase() (err error) {
@@ -255,33 +307,28 @@ func (s PostgresObjectStore) All(count int, skip int, store string) (prows commo
 	var total int64
 	rows, err = s.db.Table(safeStoreName(store)).Select("*").Count(&total).Limit(count).Offset(skip).Rows()
 	if err != nil {
-		return
+		return nil, mapPostgresError(err)
 	}
 	prows = &PostgresRows{cursor: rows, total: total}
 	return
 }
 
 func (s PostgresObjectStore) AllCursor(store string) (common.ObjectRows, error) {
-	//	result, err := r.DB(s.Database).Table(store).Run(s.Session)
-	//	if err != nil{
-	//		return nil, err
-	//	}
-	//	defer result.Close()
-	//	return RethinkRows{result}, nil
-	return nil, common.ErrNotImplemented
+	rows, err := s.db.Table(safeStoreName(store)).Select("*").Rows()
+	if err != nil {
+		return nil, mapPostgresError(err)
+	}
+	return &PostgresRows{cursor: rows}, nil
 }
 
 func (s PostgresObjectStore) AllWithinRange(filter map[string]interface{}, count int, skip int, store string, opts common.ObjectStoreOptions) (common.ObjectRows, error) {
-	return nil, common.ErrNotImplemented
+	return s.FilterGetAll(filter, count, skip, store, opts)
 }
 
 func (s PostgresObjectStore) Get(id, store string, dst interface{}) error {
 	rows, err := s.db.Table(safeStoreName(store)).Select("*").Where("id = ?", id).Limit(1).Rows()
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return common.ErrNotFound
-		}
-		return err
+		return mapPostgresError(err)
 	}
 	defer rows.Close()
 
@@ -303,10 +350,7 @@ func (s PostgresObjectStore) Before(id string, count int, skip int, store string
 	var total int64
 	rows, err = s.db.Table(safeStoreName(store)).Select("*").Where("id < ?", id).Count(&total).Limit(count).Offset(skip).Rows()
 	if err != nil {
-		if err == sql.ErrNoRows {
-			return nil, common.ErrNotFound
-		}
-		return
+		return nil, mapPostgresError(err)
 	}
 	prows = &PostgresRows{cursor: rows, total: total}
 	return
@@ -319,25 +363,82 @@ func (s PostgresObjectStore) Since(id string, count, skip int, store string) (pr
 	var total int64
 	rows, err = s.db.Table(safeStoreName(store)).Select("*").Where("id > ?", id).Count(&total).Limit(count).Offset(skip).Rows()
 	if err != nil {
-		if err == sql.ErrNoRows {
-			return nil, common.ErrNotFound
-		}
-		return
+		return nil, mapPostgresError(err)
 	}
 	prows = &PostgresRows{cursor: rows, total: total}
 	return
 }
 
-func (s PostgresObjectStore) FilterBefore(id string, filter map[string]interface{}, count int, skip int, store string, opts common.ObjectStoreOptions) (rows common.ObjectRows, err error) {
-	return nil, common.ErrNotImplemented
+func (s PostgresObjectStore) FilterBefore(id string, filter map[string]interface{}, count int, skip int, store string, opts common.ObjectStoreOptions) (prows common.ObjectRows, err error) {
+	var total int64
+	whereClauses, err := translateFilter(filter)
+	if err != nil {
+		return nil, err
+	}
+	var orderClauses []string
+	if opts != nil {
+		orderClauses, err = translateOrderBy(opts.GetOrderBy())
+		if err != nil {
+			return nil, err
+		}
+	}
+	tx := s.db.Table(safeStoreName(store)).Select("*").Where("id < ?", id)
+	tx = applyWhereClauses(tx, whereClauses)
+	tx = tx.Count(&total)
+	tx = applyOrderClauses(tx, orderClauses)
+	rows, err := tx.Limit(count).Offset(skip).Rows()
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, common.ErrNotFound
+		}
+		return nil, err
+	}
+	return &PostgresRows{cursor: rows, total: total}, nil
 }
 
 func (s PostgresObjectStore) FilterBeforeCount(id string, filter map[string]interface{}, count int, skip int, store string, opts common.ObjectStoreOptions) (int64, error) {
-	return 0, common.ErrNotImplemented
+	var cnt int64
+	whereClauses, err := translateFilter(filter)
+	if err != nil {
+		return 0, err
+	}
+	tx := s.db.Table(safeStoreName(store)).Where("id < ?", id)
+	tx = applyWhereClauses(tx, whereClauses)
+	result := tx.Count(&cnt)
+	if result.Error != nil {
+		if errors.Is(result.Error, sql.ErrNoRows) {
+			return 0, common.ErrNotFound
+		}
+		return 0, result.Error
+	}
+	return cnt, nil
 }
 
-func (s PostgresObjectStore) FilterSince(id string, filter map[string]interface{}, count int, skip int, store string, opts common.ObjectStoreOptions) (rows common.ObjectRows, err error) {
-	return nil, common.ErrNotImplemented
+func (s PostgresObjectStore) FilterSince(id string, filter map[string]interface{}, count int, skip int, store string, opts common.ObjectStoreOptions) (prows common.ObjectRows, err error) {
+	var total int64
+	whereClauses, err := translateFilter(filter)
+	if err != nil {
+		return nil, err
+	}
+	var orderClauses []string
+	if opts != nil {
+		orderClauses, err = translateOrderBy(opts.GetOrderBy())
+		if err != nil {
+			return nil, err
+		}
+	}
+	tx := s.db.Table(safeStoreName(store)).Select("*").Where("id > ?", id)
+	tx = applyWhereClauses(tx, whereClauses)
+	tx = tx.Count(&total)
+	tx = applyOrderClauses(tx, orderClauses)
+	rows, err := tx.Limit(count).Offset(skip).Rows()
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, common.ErrNotFound
+		}
+		return nil, err
+	}
+	return &PostgresRows{cursor: rows, total: total}, nil
 }
 
 func (s PostgresObjectStore) Save(key, store string, src interface{}) (string, error) {
@@ -452,24 +553,52 @@ func (f QueryField) MarshalJSON() ([]byte, error) {
 	})
 }
 
-func (s PostgresObjectStore) FilterUpdate(filter map[string]interface{}, src interface{}, store string, opts common.ObjectStoreOptions) (err error) {
-	return common.ErrNotImplemented
+func (s PostgresObjectStore) FilterUpdate(filter map[string]interface{}, src interface{}, store string, opts common.ObjectStoreOptions) error {
+	normalized, _, err := normalizeRowValues(src)
+	if err != nil {
+		return err
+	}
+	whereClauses, err := translateFilter(filter)
+	if err != nil {
+		return err
+	}
+	tx := s.db.Table(safeStoreName(store))
+	tx = applyWhereClauses(tx, whereClauses)
+	result := tx.Updates(normalized)
+	if result.Error != nil {
+		if errors.Is(result.Error, sql.ErrNoRows) {
+			return common.ErrNotFound
+		}
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return common.ErrNotFound
+	}
+	return nil
 }
-func (s PostgresObjectStore) FilterReplace(filter map[string]interface{}, src interface{}, store string, opts common.ObjectStoreOptions) (err error) {
-	return common.ErrNotImplemented
+
+func (s PostgresObjectStore) FilterReplace(filter map[string]interface{}, src interface{}, store string, opts common.ObjectStoreOptions) error {
+	return s.FilterUpdate(filter, src, store, opts)
 }
 
 func (s PostgresObjectStore) FilterGet(filter map[string]interface{}, store string, dst interface{}, opts common.ObjectStoreOptions) error {
-	q, ok := filter["q"].(map[string]interface{})
-	if !ok {
-		q = filter
-	}
-	rows, err := s.db.Table(safeStoreName(store)).Select("*").Where(q).Limit(1).Rows()
+	whereClauses, err := translateFilter(filter)
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return common.ErrNotFound
-		}
 		return err
+	}
+	var orderClauses []string
+	if opts != nil {
+		orderClauses, err = translateOrderBy(opts.GetOrderBy())
+		if err != nil {
+			return err
+		}
+	}
+	tx := s.db.Table(safeStoreName(store)).Select("*")
+	tx = applyWhereClauses(tx, whereClauses)
+	tx = applyOrderClauses(tx, orderClauses)
+	rows, err := tx.Limit(1).Rows()
+	if err != nil {
+		return mapPostgresError(err)
 	}
 	defer rows.Close()
 
@@ -487,40 +616,105 @@ func (s PostgresObjectStore) FilterGet(filter map[string]interface{}, store stri
 func (s PostgresObjectStore) FilterGetAll(filter map[string]interface{}, count int, skip int, store string, opts common.ObjectStoreOptions) (prows common.ObjectRows, err error) {
 	var total int64
 	logger.Debug("FilterGetAll", "store", store, "filter", filter, "count", count, "skip", skip, "opts", opts)
-	rows, err := s.db.Table(safeStoreName(store)).
-		// Clauses(hints.UseIndex(fmt.Sprintf("%s_pkey", store))).
-		Select("*").
-		Where(filter).
-		Count(&total).
+	whereClauses, err := translateFilter(filter)
+	if err != nil {
+		return nil, err
+	}
+	var orderClauses []string
+	if opts != nil {
+		orderClauses, err = translateOrderBy(opts.GetOrderBy())
+		if err != nil {
+			return nil, err
+		}
+	}
+	tx := s.db.Table(safeStoreName(store)).Select("*")
+	tx = applyWhereClauses(tx, whereClauses)
+	tx = tx.Count(&total)
+	tx = applyOrderClauses(tx, orderClauses)
+	rows, err := tx.
 		Limit(count).
 		Offset(skip).
 		Rows()
 	if err != nil {
-		if err == sql.ErrNoRows {
-			return nil, common.ErrNotFound
+		if isUndefinedTableError(err) {
+			return &PostgresRows{}, nil
 		}
-		return
+		return nil, mapPostgresError(err)
 	}
 	prows = &PostgresRows{cursor: rows, total: total}
 	return
 }
-func (s PostgresObjectStore) BatchDelete(ids []interface{}, store string, opts common.ObjectStoreOptions) (err error) {
-	return common.ErrNotImplemented
-}
-func (s PostgresObjectStore) BatchUpdate(id []interface{}, data []interface{}, store string, opts common.ObjectStoreOptions) (err error) {
-	return common.ErrNotImplemented
-}
-func (s PostgresObjectStore) FilterDelete(filter map[string]interface{}, store string, opts common.ObjectStoreOptions) (err error) {
-	return common.ErrNotImplemented
+func (s PostgresObjectStore) BatchDelete(ids []interface{}, store string, opts common.ObjectStoreOptions) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	return s.db.Table(safeStoreName(store)).Where("id IN ?", ids).Delete(&map[string]interface{}{}).Error
 }
 
-func (s PostgresObjectStore) BatchFilterDelete(filter []map[string]interface{}, store string, opts common.ObjectStoreOptions) error {
-	return common.ErrNotImplemented
+func (s PostgresObjectStore) BatchUpdate(ids []interface{}, data []interface{}, store string, opts common.ObjectStoreOptions) error {
+	if len(ids) != len(data) {
+		return fmt.Errorf("BatchUpdate: ids length (%d) does not match data length (%d)", len(ids), len(data))
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	table := safeStoreName(store)
+	return s.db.Transaction(func(tx *gorm.DB) error {
+		for i, id := range ids {
+			normalized, _, err := normalizeRowValues(data[i])
+			if err != nil {
+				return err
+			}
+			result := tx.Table(table).Where("id = ?", id).Updates(normalized)
+			if result.Error != nil {
+				if errors.Is(result.Error, sql.ErrNoRows) {
+					return common.ErrNotFound
+				}
+				return result.Error
+			}
+		}
+		return nil
+	})
+}
+
+func (s PostgresObjectStore) FilterDelete(filter map[string]interface{}, store string, opts common.ObjectStoreOptions) error {
+	whereClauses, err := translateFilter(filter)
+	if err != nil {
+		return err
+	}
+	tx := s.db.Table(safeStoreName(store))
+	tx = applyWhereClauses(tx, whereClauses)
+	return mapPostgresError(tx.Delete(&map[string]interface{}{}).Error)
+}
+
+func (s PostgresObjectStore) BatchFilterDelete(filters []map[string]interface{}, store string, opts common.ObjectStoreOptions) error {
+	if len(filters) == 0 {
+		return nil
+	}
+	table := safeStoreName(store)
+	return s.db.Transaction(func(tx *gorm.DB) error {
+		for _, filter := range filters {
+			whereClauses, err := translateFilter(filter)
+			if err != nil {
+				return err
+			}
+			q := applyWhereClauses(tx.Table(table), whereClauses)
+			if err := q.Delete(&map[string]interface{}{}).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 func (s PostgresObjectStore) FilterCount(filter map[string]interface{}, store string, opts common.ObjectStoreOptions) (int64, error) {
 	var cnt int64
-	q := filter["q"].(map[string]interface{})
-	result := s.db.Table(safeStoreName(store)).Where(q).Count(&cnt)
+	whereClauses, err := translateFilter(filter)
+	if err != nil {
+		return 0, err
+	}
+	tx := s.db.Table(safeStoreName(store))
+	tx = applyWhereClauses(tx, whereClauses)
+	result := tx.Count(&cnt)
 	if result.Error != nil {
 		if result.Error == sql.ErrNoRows {
 			return 0, common.ErrNotFound
@@ -533,10 +727,7 @@ func (s PostgresObjectStore) FilterCount(filter map[string]interface{}, store st
 func (s PostgresObjectStore) GetByField(name, val, store string, dst interface{}) error {
 	rows, err := s.db.Table(safeStoreName(store)).Select("*").Where(map[string]interface{}{name: val}).Limit(1).Rows()
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return common.ErrNotFound
-		}
-		return err
+		return mapPostgresError(err)
 	}
 	defer rows.Close()
 
@@ -554,10 +745,7 @@ func (s PostgresObjectStore) GetByField(name, val, store string, dst interface{}
 func (s PostgresObjectStore) GetByFieldsByField(name, val, store string, fields []string, dst interface{}) error {
 	rows, err := s.db.Table(safeStoreName(store)).Select(fields).Where(map[string]interface{}{name: val}).Limit(1).Rows()
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return common.ErrNotFound
-		}
-		return err
+		return mapPostgresError(err)
 	}
 	defer rows.Close()
 
@@ -571,8 +759,42 @@ func (s PostgresObjectStore) GetByFieldsByField(name, val, store string, fields 
 	}
 	return nil
 }
-func (s PostgresObjectStore) BatchInsert(data []interface{}, store string, opts common.ObjectStoreOptions) (keys []string, err error) {
-	return nil, common.ErrNotImplemented
+func (s PostgresObjectStore) BatchInsert(data []interface{}, store string, opts common.ObjectStoreOptions) ([]string, error) {
+	if len(data) == 0 {
+		return nil, nil
+	}
+	table := safeStoreName(store)
+	keys := make([]string, 0, len(data))
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		for _, src := range data {
+			normalized, asMap, err := normalizeRowValues(src)
+			if err != nil {
+				return err
+			}
+			q := tx.Table(table)
+			if asMap != nil {
+				q = q.Clauses(clause.OnConflict{
+					Columns:   []clause.Column{{Name: "id"}},
+					DoUpdates: clause.Assignments(asMap),
+				})
+			}
+			if err := q.Create(normalized).Error; err != nil {
+				return err
+			}
+			if asMap != nil {
+				if id, ok := asMap["id"]; ok && id != nil {
+					keys = append(keys, fmt.Sprintf("%v", id))
+					continue
+				}
+			}
+			keys = append(keys, "")
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return keys, nil
 }
 func (s PostgresObjectStore) Close() {
 	if db, err := s.db.DB(); err != nil {
