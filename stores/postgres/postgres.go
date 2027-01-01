@@ -275,7 +275,7 @@ func (s PostgresObjectStore) CreateTable(store string, config interface{}) (err 
 			// Build an in-memory filesystem with the DDL as a migration file
 			// so golang-migrate can apply it via the pgx/v5 driver.
 			fs := fstest.MapFS{
-				"1_init.up.sql": &fstest.MapFile{Data: []byte(schema)},
+				"1_init.up.sql":   &fstest.MapFile{Data: []byte(schema)},
 				"1_init.down.sql": &fstest.MapFile{Data: []byte("")},
 			}
 			src, err := iofs.New(fs, ".")
@@ -294,7 +294,6 @@ func (s PostgresObjectStore) CreateTable(store string, config interface{}) (err 
 	}
 	return nil
 }
-
 
 // Query retrieves documents matching a filter and calculates aggregations.
 func (s PostgresObjectStore) Query(filter, aggregates map[string]interface{}, count int, skip int, store string, opts common.ObjectStoreOptions) (common.ObjectRows, common.AggregateResult, error) {
@@ -678,11 +677,15 @@ func (s PostgresObjectStore) BatchUpdate(ids []interface{}, data []interface{}, 
 }
 
 func (s PostgresObjectStore) FilterDelete(filter map[string]interface{}, store string, opts common.ObjectStoreOptions) error {
+	return filterDeleteWithDB(s.db, filter, store)
+}
+
+func filterDeleteWithDB(db *gorm.DB, filter map[string]interface{}, store string) error {
 	whereClauses, err := translateFilter(filter)
 	if err != nil {
 		return err
 	}
-	tx := s.db.Table(safeStoreName(store))
+	tx := db.Table(safeStoreName(store))
 	tx = applyWhereClauses(tx, whereClauses)
 	return mapPostgresError(tx.Delete(&map[string]interface{}{}).Error)
 }
@@ -763,38 +766,71 @@ func (s PostgresObjectStore) BatchInsert(data []interface{}, store string, opts 
 	if len(data) == 0 {
 		return nil, nil
 	}
-	table := safeStoreName(store)
-	keys := make([]string, 0, len(data))
+	var keys []string
 	err := s.db.Transaction(func(tx *gorm.DB) error {
-		for _, src := range data {
-			normalized, asMap, err := normalizeRowValues(src)
-			if err != nil {
-				return err
-			}
-			q := tx.Table(table)
-			if asMap != nil {
-				q = q.Clauses(clause.OnConflict{
-					Columns:   []clause.Column{{Name: "id"}},
-					DoUpdates: clause.Assignments(asMap),
-				})
-			}
-			if err := q.Create(normalized).Error; err != nil {
-				return err
-			}
-			if asMap != nil {
-				if id, ok := asMap["id"]; ok && id != nil {
-					keys = append(keys, fmt.Sprintf("%v", id))
-					continue
-				}
-			}
-			keys = append(keys, "")
-		}
-		return nil
+		var err error
+		keys, err = batchInsertWithDB(tx, data, store)
+		return err
 	})
 	if err != nil {
 		return nil, err
 	}
 	return keys, nil
+}
+
+func batchInsertWithDB(db *gorm.DB, data []interface{}, store string) ([]string, error) {
+	table := safeStoreName(store)
+	keys := make([]string, 0, len(data))
+	for _, src := range data {
+		normalized, asMap, err := normalizeRowValues(src)
+		if err != nil {
+			return nil, err
+		}
+		q := db.Table(table)
+		if asMap != nil {
+			q = q.Clauses(clause.OnConflict{
+				Columns:   []clause.Column{{Name: "id"}},
+				DoUpdates: clause.Assignments(asMap),
+			})
+		}
+		if err := q.Create(normalized).Error; err != nil {
+			return nil, err
+		}
+		if asMap != nil {
+			if id, ok := asMap["id"]; ok && id != nil {
+				keys = append(keys, fmt.Sprintf("%v", id))
+				continue
+			}
+		}
+		keys = append(keys, "")
+	}
+	return keys, nil
+}
+
+type postgresTx struct {
+	tx *gorm.DB
+}
+
+func (t *postgresTx) BatchInsert(data []interface{}, store string, opts common.ObjectStoreOptions) ([]string, error) {
+	if len(data) == 0 {
+		return nil, nil
+	}
+	return batchInsertWithDB(t.tx, data, store)
+}
+
+func (t *postgresTx) FilterDelete(filter map[string]interface{}, store string, opts common.ObjectStoreOptions) error {
+	return filterDeleteWithDB(t.tx, filter, store)
+}
+
+// WithTx runs fn inside a single Postgres transaction. Any error returned by
+// fn rolls back every write made through the supplied TxWriter.
+func (s PostgresObjectStore) WithTx(fn func(tx common.TxWriter) error) error {
+	if fn == nil {
+		return errors.New("postgres: WithTx requires a callback")
+	}
+	return s.db.Transaction(func(tx *gorm.DB) error {
+		return fn(&postgresTx{tx: tx})
+	})
 }
 func (s PostgresObjectStore) Close() {
 	if db, err := s.db.DB(); err != nil {
