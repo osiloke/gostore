@@ -5,7 +5,7 @@ go 1.25.5
 require (
 	github.com/fergusstrange/embedded-postgres v1.34.0
 	github.com/golang-migrate/migrate/v4 v4.19.1
-	github.com/osiloke/gostore/common v1.5.0
+	github.com/osiloke/gostore/common v1.7.0
 	github.com/osiloke/gostore/testing v1.5.0
 	gorm.io/driver/postgres v1.6.0
 	gorm.io/plugin/opentelemetry v0.1.16
